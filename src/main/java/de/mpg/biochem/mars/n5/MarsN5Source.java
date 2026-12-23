@@ -45,11 +45,15 @@ import net.imglib2.type.numeric.NumericType;
 import net.imglib2.util.ConstantUtils;
 import net.imglib2.view.Views;
 
-public class MarsN5Source<T extends NumericType<T>> extends AbstractSource<T> {
+public class MarsN5Source<T extends NumericType<T>> extends AbstractSource<T>
+	implements BlockSource
+{
 
 	protected final RandomAccessibleInterval<T>[] images;
 
 	protected final AffineTransform3D[] transforms;
+
+	private int[] blockSize;
 
 	public MarsN5Source(final T type, final String name,
 		final RandomAccessibleInterval<T>[] images,
@@ -58,6 +62,15 @@ public class MarsN5Source<T extends NumericType<T>> extends AbstractSource<T> {
 		super(type, name);
 		this.images = images;
 		this.transforms = transforms;
+	}
+
+	void setBlockSize(final int[] blockSize) {
+		this.blockSize = blockSize;
+	}
+
+	@Override
+	public int[] getBlockSize() {
+		return blockSize == null ? null : blockSize.clone();
 	}
 
 	@Override

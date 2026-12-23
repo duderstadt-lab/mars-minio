@@ -32,15 +32,13 @@ import java.io.IOException;
 import java.util.HashMap;
 import java.util.Map;
 
-import org.janelia.saalfeldlab.n5.N5Reader;
-import org.janelia.saalfeldlab.n5.imglib2.N5Utils;
-
 import bdv.util.volatiles.SharedQueue;
 import bdv.viewer.Source;
 import de.mpg.biochem.mars.metadata.MarsBdvSource;
 import de.mpg.biochem.mars.metadata.MarsMetadata;
 import net.imglib2.RandomAccessibleInterval;
 import net.imglib2.Volatile;
+import net.imglib2.cache.img.CachedCellImg;
 import net.imglib2.realtransform.AffineTransform3D;
 import net.imglib2.type.NativeType;
 import net.imglib2.type.numeric.NumericType;
@@ -58,15 +56,18 @@ import net.imglib2.view.Views;
  * {@link #loadN5VolatileSource}. Code that does both with the same source uses
  * {@link #loadN5SharedSource}, so that no block is read twice.
  * <p>
- * Reader and dimension caches are instance-level: create one loader per
- * logical scope (a viewer frame, a batch export, a command run) and let it be
- * garbage collected, or call {@link #close()}, to release the N5 readers.
+ * Create one loader per logical scope (a viewer, a batch export, a command run)
+ * and call {@link #close()} to release the N5 readers. What a viewer opened with
+ * {@link #loadN5SharedSource} is also used by all other loaders until the viewer
+ * is closed, so blocks that were already loaded for the screen are not read
+ * again. The transforms always come from the metadata record given.
  *
  * @author Karl Duderstadt
  */
 public class MarsN5SourceLoader {
 
-	private final Map<String, N5Reader> n5Readers = new HashMap<>();
+	// By path.
+	private final Map<String, OpenContainer> containers = new HashMap<>();
 
 	// metaUID -> (sourceName -> dimensions)
 	private final Map<String, Map<String, long[]>> sourceDimensions =
@@ -76,11 +77,11 @@ public class MarsN5SourceLoader {
 	private int numTimePoints = 1;
 
 	/** Non-volatile load: all pixels present on read. Use for pixel scanning. */
-	public <T extends NumericType<T> & NativeType<T>> Source<T> loadN5Source(
-		final MarsBdvSource source, final MarsMetadata meta) throws IOException
+	public synchronized <T extends NumericType<T> & NativeType<T>> Source<T>
+		loadN5Source(
+			final MarsBdvSource source, final MarsMetadata meta) throws IOException
 	{
-		return build(source, meta, N5Utils.open(getReader(source), source
-			.getN5Dataset()));
+		return build(source, meta, getImage(source, false));
 	}
 
 	/** Volatile load: progressive on-demand loading. Use for the viewer only. */
@@ -103,14 +104,13 @@ public class MarsN5SourceLoader {
 	 * @return the source in both forms.
 	 * @throws IOException if the dataset can't be opened.
 	 */
-	public <T extends NumericType<T> & NativeType<T>> SharedN5Source<T>
-		loadN5SharedSource(final MarsBdvSource source, final MarsMetadata meta,
+	public synchronized <T extends NumericType<T> & NativeType<T>>
+		SharedN5Source<T> loadN5SharedSource(final MarsBdvSource source, final MarsMetadata meta,
 			final SharedQueue sharedQueue) throws IOException
 	{
 		// Opened for volatile access, which can also be read directly: reading a
 		// pixel then waits until its block is loaded.
-		final Source<T> n5Source = build(source, meta, N5Utils.openVolatile(
-			getReader(source), source.getN5Dataset()));
+		final Source<T> n5Source = build(source, meta, getImage(source, true));
 		final Source<? extends Volatile<T>> volatileSource =
 			n5Source instanceof MarsSingleTimePointN5Source
 				? ((MarsSingleTimePointN5Source<T>) n5Source).asVolatile(sharedQueue)
@@ -118,19 +118,20 @@ public class MarsN5SourceLoader {
 		return new SharedN5Source<>(n5Source, volatileSource);
 	}
 
-	private N5Reader getReader(final MarsBdvSource source) {
-		N5Reader reader = n5Readers.get(source.getPath());
-		if (reader == null) {
-			reader = new MarsN5ViewerReaderFun().apply(source.getPath());
-			n5Readers.put(source.getPath(), reader);
-		}
-		return reader;
+	private CachedCellImg<?, ?> getImage(final MarsBdvSource source,
+		final boolean forViewing)
+	{
+		final String path = source.getPath();
+		final OpenContainer container = OpenContainer.get(path, this, containers
+			.get(path), forViewing);
+		containers.put(path, container);
+		return container.getImage(source.getN5Dataset());
 	}
 
 	@SuppressWarnings({ "rawtypes", "unchecked" })
 	private <T extends NumericType<T> & NativeType<T>> Source<T> build(
 		final MarsBdvSource source, final MarsMetadata meta,
-		final RandomAccessibleInterval wholeImage)
+		final CachedCellImg wholeImage)
 	{
 		// wholeImage should be XYT or XYCT. If XYCT, we hyperSlice to get one
 		// channel. XYZCT should also be supported.
@@ -150,6 +151,8 @@ public class MarsN5SourceLoader {
 
 		final RandomAccessibleInterval[] images = new RandomAccessibleInterval[1];
 		images[0] = image;
+		final int[] blockSize = { wholeImage.getCellGrid().cellDimension(0),
+			wholeImage.getCellGrid().cellDimension(1) };
 
 		if (source.getSingleTimePointMode()) {
 			final AffineTransform3D[] transforms = new AffineTransform3D[tSize];
@@ -162,6 +165,7 @@ public class MarsN5SourceLoader {
 			final MarsSingleTimePointN5Source<T> n5Source =
 				new MarsSingleTimePointN5Source<>((T) Util.getTypeFromInterval(image),
 					source.getName(), images, transforms, singleTimePoint);
+			n5Source.setBlockSize(blockSize);
 
 			return n5Source;
 		}
@@ -178,27 +182,32 @@ public class MarsN5SourceLoader {
 
 			final MarsN5Source<T> n5Source = new MarsN5Source<>((T) Util
 				.getTypeFromInterval(image), source.getName(), images, transforms);
+			n5Source.setBlockSize(blockSize);
 
 			return n5Source;
 		}
 	}
 
 	/** Dimensions captured for a loaded source, or null if not loaded. */
-	public long[] getDimensions(final String metaUID, final String sourceName) {
+	public synchronized long[] getDimensions(final String metaUID,
+		final String sourceName)
+	{
 		final Map<String, long[]> m = sourceDimensions.get(metaUID);
 		return (m == null) ? null : m.get(sourceName);
 	}
 
 	/** Largest time dimension across all sources loaded by this instance. */
-	public int getNumTimePoints() {
+	public synchronized int getNumTimePoints() {
 		return numTimePoints;
 	}
 
-	/** Closes all cached N5 readers and clears caches. */
-	public void close() {
-		for (N5Reader reader : n5Readers.values())
-			reader.close();
-		n5Readers.clear();
+	/**
+	 * Closes all N5 readers that no other loader uses and clears caches. The
+	 * sources must not be used afterwards.
+	 */
+	public synchronized void close() {
+		containers.values().forEach(container -> container.release(this));
+		containers.clear();
 		sourceDimensions.clear();
 	}
 }

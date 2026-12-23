@@ -43,12 +43,14 @@ import net.imglib2.type.numeric.NumericType;
 import net.imglib2.view.Views;
 
 public class MarsSingleTimePointN5Source<T extends NumericType<T>> extends
-	AbstractSource<T>
+	AbstractSource<T> implements BlockSource
 {
 
 	protected final RandomAccessibleInterval<T>[] images;
 
 	protected final AffineTransform3D[] transforms;
+
+	private int[] blockSize;
 
 	protected final int singleTimePoint;
 
@@ -60,6 +62,15 @@ public class MarsSingleTimePointN5Source<T extends NumericType<T>> extends
 		this.images = images;
 		this.transforms = transforms;
 		this.singleTimePoint = singleTimePoint;
+	}
+
+	void setBlockSize(final int[] blockSize) {
+		this.blockSize = blockSize;
+	}
+
+	@Override
+	public int[] getBlockSize() {
+		return blockSize == null ? null : blockSize.clone();
 	}
 
 	@Override

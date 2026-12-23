@@ -215,6 +215,51 @@ abstract class FormatTest {
 	}
 
 	@Test
+	void otherLoadersUseTheBlocksOfTheViewer() throws Exception {
+		final MarsBdvSource source = source(1, -1);
+		final MarsN5SourceLoader other = new MarsN5SourceLoader();
+		final MarsN5SourceLoader late = new MarsN5SourceLoader();
+		try {
+			// Opened before the viewer.
+			assertPixels(other.<UnsignedShortType> loadN5Source(source,
+				new MarsOMEMetadata("record")), 0, 1, 0);
+			assertPixels(load(1, -1).getSource(), 3, 1, 3);
+			final Map<Path, byte[]> blocks = new HashMap<>();
+			for (Path file : blockFiles()) {
+				blocks.put(file, Files.readAllBytes(file));
+				Files.write(file, new byte[] { 1, 2, 3 });
+			}
+			final Source<UnsignedShortType> shared = other.loadN5Source(source,
+				new MarsOMEMetadata("another record"));
+			assertPixels(shared, 3, 1, 3);
+
+			// It can still be read when the viewer is closed, but is not used for
+			// new sources.
+			loader.close();
+			assertPixels(shared, 3, 1, 3);
+			for (MarsN5SourceLoader l : new MarsN5SourceLoader[] { other, late }) {
+				final Source<UnsignedShortType> fresh = l.loadN5Source(source,
+					new MarsOMEMetadata("record"));
+				assertThrows(RuntimeException.class, () -> assertPixels(fresh, 3, 1,
+					3));
+			}
+			for (Map.Entry<Path, byte[]> block : blocks.entrySet())
+				Files.write(block.getKey(), block.getValue());
+			assertPixels(shared, 2, 1, 2);
+		}
+		finally {
+			other.close();
+			late.close();
+		}
+	}
+
+	@Test
+	void blockSizeIsKnown() throws Exception {
+		final int[] size = ((BlockSource) load(1, -1).getSource()).getBlockSize();
+		assertTrue(size[0] > 0 && size[0] < SIZE && size[1] > 0 && size[1] < SIZE);
+	}
+
+	@Test
 	void unreadableBlockIsAnErrorAndCanBeReadLater() throws Exception {
 		final SharedN5Source<UnsignedShortType> shared = load(1, -1);
 		final Map<Path, byte[]> blocks = new HashMap<>();
@@ -233,6 +278,11 @@ abstract class FormatTest {
 	private SharedN5Source<UnsignedShortType> load(final int channel,
 		final int singleTimePoint) throws Exception
 	{
+		return loader.loadN5SharedSource(source(channel, singleTimePoint),
+			new MarsOMEMetadata("record"), queue);
+	}
+
+	private MarsBdvSource source(final int channel, final int singleTimePoint) {
 		final MarsBdvSource source = new MarsBdvSource("source");
 		source.setN5(true);
 		source.setPath(container.toString());
@@ -240,8 +290,7 @@ abstract class FormatTest {
 		source.setChannel(channel);
 		source.setSingleTimePointMode(singleTimePoint >= 0);
 		if (singleTimePoint >= 0) source.setSingleTimePoint(singleTimePoint);
-		return loader.loadN5SharedSource(source, new MarsOMEMetadata("record"),
-			queue);
+		return source;
 	}
 
 	/** The files with pixels, which are all but those with the attributes. */
