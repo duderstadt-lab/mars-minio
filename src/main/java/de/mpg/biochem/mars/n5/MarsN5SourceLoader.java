@@ -40,6 +40,7 @@ import bdv.viewer.Source;
 import de.mpg.biochem.mars.metadata.MarsBdvSource;
 import de.mpg.biochem.mars.metadata.MarsMetadata;
 import net.imglib2.RandomAccessibleInterval;
+import net.imglib2.Volatile;
 import net.imglib2.realtransform.AffineTransform3D;
 import net.imglib2.type.NativeType;
 import net.imglib2.type.numeric.NumericType;
@@ -54,7 +55,8 @@ import net.imglib2.view.Views;
  * viewer for performance). The volatile/non-volatile choice belongs to the
  * caller: code that scans every pixel (integration, kymograph export) must
  * use {@link #loadN5Source} so no tile is missed; the interactive viewer uses
- * {@link #loadN5VolatileSource}.
+ * {@link #loadN5VolatileSource}. Code that does both with the same source uses
+ * {@link #loadN5SharedSource}, so that no block is read twice.
  * <p>
  * Reader and dimension caches are instance-level: create one loader per
  * logical scope (a viewer frame, a batch export, a command run) and let it be
@@ -77,36 +79,59 @@ public class MarsN5SourceLoader {
 	public <T extends NumericType<T> & NativeType<T>> Source<T> loadN5Source(
 		final MarsBdvSource source, final MarsMetadata meta) throws IOException
 	{
-		return build(source, meta, false, null);
+		return build(source, meta, N5Utils.open(getReader(source), source
+			.getN5Dataset()));
 	}
 
 	/** Volatile load: progressive on-demand loading. Use for the viewer only. */
+	@SuppressWarnings("unchecked")
 	public <T extends NumericType<T> & NativeType<T>> Source<T>
 		loadN5VolatileSource(final MarsBdvSource source, final MarsMetadata meta,
 			final SharedQueue sharedQueue) throws IOException
 	{
-		return build(source, meta, true, sharedQueue);
+		return (Source<T>) loadN5SharedSource(source, meta, sharedQueue)
+			.getVolatileSource();
+	}
+
+	/**
+	 * Loads a source for viewing and for reading complete pixels. Both share the
+	 * blocks that are loaded.
+	 *
+	 * @param source the N5 dataset.
+	 * @param meta the metadata record of the source.
+	 * @param sharedQueue loads the blocks for viewing.
+	 * @return the source in both forms.
+	 * @throws IOException if the dataset can't be opened.
+	 */
+	public <T extends NumericType<T> & NativeType<T>> SharedN5Source<T>
+		loadN5SharedSource(final MarsBdvSource source, final MarsMetadata meta,
+			final SharedQueue sharedQueue) throws IOException
+	{
+		// Opened for volatile access, which can also be read directly: reading a
+		// pixel then waits until its block is loaded.
+		final Source<T> n5Source = build(source, meta, N5Utils.openVolatile(
+			getReader(source), source.getN5Dataset()));
+		final Source<? extends Volatile<T>> volatileSource =
+			n5Source instanceof MarsSingleTimePointN5Source
+				? ((MarsSingleTimePointN5Source<T>) n5Source).asVolatile(sharedQueue)
+				: ((MarsN5Source<T>) n5Source).asVolatile(sharedQueue);
+		return new SharedN5Source<>(n5Source, volatileSource);
+	}
+
+	private N5Reader getReader(final MarsBdvSource source) {
+		N5Reader reader = n5Readers.get(source.getPath());
+		if (reader == null) {
+			reader = new MarsN5ViewerReaderFun().apply(source.getPath());
+			n5Readers.put(source.getPath(), reader);
+		}
+		return reader;
 	}
 
 	@SuppressWarnings({ "rawtypes", "unchecked" })
 	private <T extends NumericType<T> & NativeType<T>> Source<T> build(
 		final MarsBdvSource source, final MarsMetadata meta,
-		final boolean volatileLoad, final SharedQueue sharedQueue)
-		throws IOException
+		final RandomAccessibleInterval wholeImage)
 	{
-		final N5Reader reader;
-		if (n5Readers.containsKey(source.getPath())) {
-			reader = n5Readers.get(source.getPath());
-		}
-		else {
-			reader = new MarsN5ViewerReaderFun().apply(source.getPath());
-			n5Readers.put(source.getPath(), reader);
-		}
-
-		final RandomAccessibleInterval wholeImage = volatileLoad ? N5Utils
-			.openVolatile(reader, source.getN5Dataset()) : N5Utils.open(reader,
-				source.getN5Dataset());
-
 		// wholeImage should be XYT or XYCT. If XYCT, we hyperSlice to get one
 		// channel. XYZCT should also be supported.
 		final int dims = wholeImage.numDimensions();
@@ -138,8 +163,7 @@ public class MarsN5SourceLoader {
 				new MarsSingleTimePointN5Source<>((T) Util.getTypeFromInterval(image),
 					source.getName(), images, transforms, singleTimePoint);
 
-			return volatileLoad ? (Source<T>) n5Source.asVolatile(sharedQueue)
-				: n5Source;
+			return n5Source;
 		}
 		else {
 			final AffineTransform3D[] transforms = new AffineTransform3D[tSize];
@@ -155,8 +179,7 @@ public class MarsN5SourceLoader {
 			final MarsN5Source<T> n5Source = new MarsN5Source<>((T) Util
 				.getTypeFromInterval(image), source.getName(), images, transforms);
 
-			return volatileLoad ? (Source<T>) n5Source.asVolatile(sharedQueue)
-				: n5Source;
+			return n5Source;
 		}
 	}
 
