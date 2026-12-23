@@ -35,15 +35,26 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
+import org.janelia.saalfeldlab.n5.FileSystemKeyValueAccess;
 import org.janelia.saalfeldlab.n5.GzipCompression;
 import org.janelia.saalfeldlab.n5.N5FSWriter;
+import org.janelia.saalfeldlab.n5.N5Writer;
 import org.janelia.saalfeldlab.n5.imglib2.N5Utils;
+import org.janelia.saalfeldlab.n5.zarr.N5ZarrWriter;
+import org.janelia.saalfeldlab.n5.zarr.v3.ZarrV3KeyValueWriter;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+
+import com.google.gson.GsonBuilder;
 
 import bdv.util.volatiles.SharedQueue;
 import bdv.viewer.Source;
@@ -57,7 +68,81 @@ import net.imglib2.img.array.ArrayImgs;
 import net.imglib2.type.numeric.integer.UnsignedShortType;
 import net.imglib2.view.Views;
 
+/** Runs the same tests for each format a source can have. */
 public class SharedN5SourceTest {
+
+	private static final int[] CHUNK = { 64, 64, 1, 1 };
+
+	@Nested
+	class N5 extends FormatTest {
+
+		N5() {
+			super("test.n5");
+		}
+
+		@Override
+		void save(final Img<UnsignedShortType> image, final String path) {
+			try (N5Writer writer = new N5FSWriter(path)) {
+				N5Utils.save(image, writer, "Pos0", CHUNK, new GzipCompression());
+			}
+		}
+	}
+
+	@Nested
+	class ZarrV2 extends FormatTest {
+
+		ZarrV2() {
+			super("test.zarr");
+		}
+
+		@Override
+		void save(final Img<UnsignedShortType> image, final String path) {
+			try (N5Writer writer = new N5ZarrWriter(path)) {
+				N5Utils.save(image, writer, "Pos0", CHUNK, new GzipCompression());
+			}
+		}
+	}
+
+	@Nested
+	class ZarrV3 extends FormatTest {
+
+		ZarrV3() {
+			super("test.zarr");
+		}
+
+		@Override
+		void save(final Img<UnsignedShortType> image, final String path) {
+			try (N5Writer writer = zarrV3Writer(path)) {
+				N5Utils.save(image, writer, "Pos0", CHUNK, new GzipCompression());
+			}
+		}
+	}
+
+	@Nested
+	class ShardedZarrV3 extends FormatTest {
+
+		ShardedZarrV3() {
+			super("test.zarr");
+		}
+
+		@Override
+		void save(final Img<UnsignedShortType> image, final String path)
+			throws Exception
+		{
+			try (N5Writer writer = zarrV3Writer(path)) {
+				MarsZarrWriter.saveSharded(image, writer, "Pos0", CHUNK, new int[] {
+					256, 256, 1, 2 }, new GzipCompression(), 2);
+			}
+		}
+	}
+
+	private static N5Writer zarrV3Writer(final String path) {
+		return new ZarrV3KeyValueWriter(new FileSystemKeyValueAccess(), path,
+			new GsonBuilder(), true);
+	}
+}
+
+abstract class FormatTest {
 
 	private static final int SIZE = 200;
 	private static final int CHANNELS = 2;
@@ -68,10 +153,20 @@ public class SharedN5SourceTest {
 
 	private final MarsN5SourceLoader loader = new MarsN5SourceLoader();
 	private final SharedQueue queue = new SharedQueue(4);
+	private final String name;
 	private Path container;
 
+	/** @param name of the container, with the ending of its format. */
+	FormatTest(final String name) {
+		this.name = name;
+	}
+
+	/** Saves an image as the dataset Pos0 of a new container. */
+	abstract void save(Img<UnsignedShortType> image, String path)
+		throws Exception;
+
 	@BeforeEach
-	void write() {
+	void write() throws Exception {
 		// XYCT, where no pixel is zero.
 		final Img<UnsignedShortType> image = ArrayImgs.unsignedShorts(SIZE, SIZE,
 			CHANNELS, TIMEPOINTS);
@@ -81,11 +176,8 @@ public class SharedN5SourceTest {
 			cursor.get().set(value(cursor.getIntPosition(0), cursor.getIntPosition(
 				1), cursor.getIntPosition(2), cursor.getIntPosition(3)));
 		}
-		container = folder.resolve("test.n5");
-		try (N5FSWriter writer = new N5FSWriter(container.toString())) {
-			N5Utils.save(image, writer, "Pos0", new int[] { 64, 64, 1, 1 },
-				new GzipCompression());
-		}
+		container = folder.resolve(name);
+		save(image, container.toString());
 	}
 
 	@AfterEach
@@ -117,20 +209,24 @@ public class SharedN5SourceTest {
 		final SharedN5Source<UnsignedShortType> shared = load(1, -1);
 		assertPixels(shared.getSource(), 3, 1, 3);
 		// Nothing is left to read them from.
-		deleteBlocks();
+		for (Path file : blockFiles())
+			Files.delete(file);
 		assertTrue(allValid(shared.getVolatileSource(), 3));
 	}
 
 	@Test
 	void unreadableBlockIsAnErrorAndCanBeReadLater() throws Exception {
 		final SharedN5Source<UnsignedShortType> shared = load(1, -1);
-		final Path block = container.resolve("Pos0/0/0/1/2");
-		final byte[] bytes = Files.readAllBytes(block);
-		Files.write(block, new byte[] { 1, 2, 3 });
+		final Map<Path, byte[]> blocks = new HashMap<>();
+		for (Path file : blockFiles()) {
+			blocks.put(file, Files.readAllBytes(file));
+			Files.write(file, new byte[] { 1, 2, 3 });
+		}
 		assertFalse(allValid(shared.getVolatileSource(), 2));
 		assertThrows(RuntimeException.class, () -> assertPixels(shared.getSource(),
 			2, 1, 2));
-		Files.write(block, bytes);
+		for (Map.Entry<Path, byte[]> block : blocks.entrySet())
+			Files.write(block.getKey(), block.getValue());
 		assertPixels(shared.getSource(), 2, 1, 2);
 	}
 
@@ -148,11 +244,14 @@ public class SharedN5SourceTest {
 			queue);
 	}
 
-	private void deleteBlocks() throws Exception {
+	/** The files with pixels, which are all but those with the attributes. */
+	private List<Path> blockFiles() throws Exception {
 		try (Stream<Path> files = Files.walk(container.resolve("Pos0"))) {
-			for (Path file : (Iterable<Path>) files.filter(Files::isRegularFile)
-				.filter(f -> !f.getFileName().toString().endsWith(".json"))::iterator)
-				Files.delete(file);
+			final List<Path> blocks = files.filter(Files::isRegularFile).filter(
+				file -> !file.getFileName().toString().matches(
+					"\\.z.*|.*\\.json")).collect(Collectors.toList());
+			assertFalse(blocks.isEmpty());
+			return blocks;
 		}
 	}
 
