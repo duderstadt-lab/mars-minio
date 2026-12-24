@@ -31,6 +31,7 @@ package de.mpg.biochem.mars.n5;
 import java.util.HashMap;
 import java.util.Map;
 
+import org.janelia.saalfeldlab.n5.N5Exception;
 import org.janelia.saalfeldlab.n5.N5Reader;
 import org.janelia.saalfeldlab.n5.imglib2.N5Utils;
 
@@ -131,7 +132,15 @@ final class OpenContainer {
 		synchronized (images) {
 			CachedCellImg<?, ?> image = images.get(dataset);
 			if (image == null) {
-				image = N5Utils.openVolatile(reader, dataset);
+				try {
+					image = N5Utils.openVolatile(reader, dataset);
+				}
+				catch (NullPointerException e) {
+					// Only looked up now, since it takes another request.
+					if (reader.datasetExists(dataset)) throw e;
+					throw new N5Exception("There is no dataset " + dataset + " in " +
+						path, e);
+				}
 				images.put(dataset, image);
 			}
 			return image;
